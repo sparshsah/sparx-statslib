@@ -1,4 +1,4 @@
-# foggySTATSLIB
+# SpARX-StatsLib
 
 author: [@sparshsah](https://github.com/sparshsah)
 
