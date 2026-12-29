@@ -174,6 +174,63 @@ def __get_est_deviations(
     return est_deviations
 
 
+def __get_rolling_cov(
+        df: FloatDF, de_avg_kind: Optional[str], bessel_degree: int,
+        smoothing_avg_kind: str, smoothing_window_kind: str, smoothing_horizon: int,
+        est_horizon: int, est_min_frac: float
+    ) -> FloatSeries:
+    """Center and smooth each estimation sample without using earlier observations."""
+    # Keep gaps in the time axis, but estimate both means from the same pairs.
+    paired = df.notna().all(axis=1)
+    df = df.where(paired, axis=0)
+    min_pairs = int(np.ceil(est_min_frac * est_horizon))
+    counts = paired.rolling(est_horizon, min_periods=min_pairs).sum()
+    ends = np.flatnonzero(counts >= max(1, min_pairs))
+    result = np.full(len(df), np.nan)
+
+    def covariance(products):
+        # Smoothing can leave fewer observations than the raw estimation sample.
+        n = np.sum(~np.isnan(products), axis=-1)
+        denominator = np.where((n > 0) & (n > bessel_degree), n - bessel_degree, np.nan)
+        return np.nansum(products, axis=-1) / denominator
+
+    # Batch ordinary rolling means when smoothing requires complete spans.
+    # Left padding allows partial estimation windows without borrowing history.
+    span = smoothing_horizon
+    if (
+        de_avg_kind in (None, "arith_mean") and smoothing_avg_kind == "arith_mean"
+        and smoothing_window_kind == "rolling" and span > 0
+        and np.ceil(REASONABLE_FRACTION_OF_TOTAL * span) == span
+    ):
+        width = min(est_horizon, len(df))
+        if span > width or ends.size == 0:
+            return pd.Series(result, index=df.index)
+        values = df.to_numpy(dtype=float, na_value=np.nan)
+        padded = np.pad(values, ((width - 1, 0), (0, 0)), constant_values=np.nan)
+        windows = np.lib.stride_tricks.sliding_window_view(padded, width, axis=0)
+        # Bound temporary arrays rather than materializing all windows at once.
+        for batch in fsc.get_chunks(ends, sz=max(1, 100_000 // width)):
+            sample = windows[batch]  # (estimation windows, two series, time)
+            if de_avg_kind is not None:
+                sample = sample - np.nanmean(sample, axis=-1, keepdims=True)
+            if span > 1:
+                spans = np.lib.stride_tricks.sliding_window_view(sample, span, axis=-1)
+                sample = spans.mean(axis=-1)
+            # Each smoothed deviation carries a sqrt(span) scale factor.
+            result[batch] = covariance(span * sample[:, 0] * sample[:, 1])
+    else:
+        # Use the existing estimators for other averages and partial smoothing spans.
+        for end in ends:
+            window = df.iloc[max(0, end + 1 - est_horizon):end + 1]
+            deviations = window.apply(__get_est_deviations, de_avg_kind=de_avg_kind)
+            smoothed = __smooth(
+                deviations, avg_kind=smoothing_avg_kind, window_kind=smoothing_window_kind,
+                horizon=span, scale_up_pow=0.5
+            )
+            result[end] = covariance(np.atleast_1d(smoothed["a"] * smoothed["b"]))
+    return pd.Series(result, index=df.index)
+
+
 def _get_est_cov(
         ser_a: FloatSeries, ser_b: FloatSeries,
         de_avg_kind: Optional[str]=DEFAULT_DE_AVG_KIND,
@@ -188,6 +245,8 @@ def _get_est_cov(
     ) -> Floatlike:
     """Simple GARCH estimate of covariance.
     The estimate at time `t` incorporates information up to and including `t`.
+    For rolling estimates, each window has its own center and smoothing history.
+    `est_min_frac` applies to paired observations before smoothing.
 
     You can get a "robust" estimate by setting smoothing_avg_kind = "median",
         which will tend to "filter out" highly-influential one-off outliers.
@@ -197,17 +256,19 @@ def _get_est_cov(
     * https://github.com/sparshsah/foggy-demo/blob/main/demo/stats/risk-bias-variance.ipynb.pdf
     * https://faculty.fuqua.duke.edu/~charvey/Research/Published_Papers/P135_The_impact_of.pdf
     """
-    # TODO(sparshsah): this isn't the behavior you'd expect... (check GitHub issue)
-    # this is so hacky... but if I use just `est_min_frac`, then I need to wait
-    # that long for the mean to be estimated (which is enough to estimate deviations) PLUS
-    # that long again for the covariance to be estimated
-    adj_est_min_frac = 0.5 * est_min_frac
-    del est_min_frac
     df = fsc.get_df([
         ("a", ser_a),
         ("b", ser_b)
     ], values_are="columns")
     del ser_b, ser_a
+    bessel_degree = fsc.maybe(bessel_degree, int(de_avg_kind is not None))
+    if est_window_kind == "rolling":
+        return __get_rolling_cov(
+            df, de_avg_kind, bessel_degree, smoothing_avg_kind,
+            smoothing_window_kind, smoothing_horizon, est_horizon, est_min_frac
+        )
+    # Keep the existing warm-up for estimators that accumulate deviations over time.
+    adj_est_min_frac = 0.5 * est_min_frac
     est_deviations = df.apply(
         lambda col: __get_est_deviations(
             col,
@@ -243,7 +304,6 @@ def _get_est_cov(
         kind=est_window_kind,
         horizon=est_horizon
     ).sum()
-    bessel_degree = fsc.maybe(bessel_degree, bool(de_avg_kind))
     bessel_factor = sample_sz / ( sample_sz - bessel_degree )
     besseled_est_cov = est_cov * bessel_factor
     return besseled_est_cov
